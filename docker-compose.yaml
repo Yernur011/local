@@ -63,5 +63,23 @@ services:
     depends_on:
       - redis
 
+  postgres:
+    image: postgres:18
+    container_name: postgres18
+    restart: always
+
+    environment:
+      POSTGRES_DB: security
+      POSTGRES_USER: security
+      POSTGRES_PASSWORD: security
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql
+
+
 volumes:
   redis_data:
+  postgres_data:
