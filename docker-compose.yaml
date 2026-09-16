@@ -1,5 +1,13 @@
 version: '3.8'
 
+# Общая локальная инфраструктура для всех сервисов организации pf/*.
+# Раньше каждый сервис поднимал свои Postgres/Redis/Kafka в собственном
+# .deploy/docker-compose.yaml на одинаковых портах (5432/6379/9092) — из-за
+# этого нельзя было поднять два сервиса одновременно без конфликта портов.
+# Теперь все сервисы подключаются сюда через localhost:<порт> (при запуске
+# с хоста) либо через имя контейнера во внутренней сети pf-local-network
+# (если сервис тоже запускается в докере).
+
 services:
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
@@ -7,6 +15,9 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+    restart: unless-stopped
+    networks:
+      - pf-local-network
 
   kafka:
     image: confluentinc/cp-kafka:7.5.0
@@ -18,13 +29,16 @@ services:
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      # Настройки для доступа как внутри Docker-сети, так и снаружи (localhost)
+      # Доступ и изнутри докер-сети (kafka:29092), и снаружи (localhost:9092)
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    restart: unless-stopped
+    networks:
+      - pf-local-network
 
   # Веб-интерфейс для управления Kafka
   akhq:
@@ -41,45 +55,147 @@ services:
       - "38080:8080"
     depends_on:
       - kafka
+    networks:
+      - pf-local-network
 
-  # Основной контейнер Redis
   redis:
     image: redis:7.2-alpine
     container_name: redis_server
-    restart: always
+    restart: unless-stopped
     ports:
       - "6379:6379"
     volumes:
       - redis_data:/data
     command: redis-server --save 60 1 --loglevel warning
+    networks:
+      - pf-local-network
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
-  # Графический интерфейс для управления (необязательно, но полезно)
   redis-insight:
     image: redis/redisinsight:latest
     container_name: redis_insight
-    restart: always
+    restart: unless-stopped
     ports:
       - "5540:5540"
     depends_on:
       - redis
+    networks:
+      - pf-local-network
 
   postgres:
     image: postgres:18
     container_name: postgres18
-    restart: always
-
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: security
-      POSTGRES_USER: security
-      POSTGRES_PASSWORD: security
-
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
     ports:
       - "5432:5432"
-
     volumes:
       - postgres_data:/var/lib/postgresql
+      - ./init-scripts:/docker-entrypoint-initdb.d:ro
+    networks:
+      - pf-local-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
+  # --- Object storage (storage-service) ---
+  rustfs:
+    image: rustfs/rustfs:latest
+    container_name: rustfs-server
+    security_opt:
+      - "no-new-privileges:true"
+    ports:
+      - "9000:9000" # S3 API
+      - "9001:9001" # Web-консоль
+    environment:
+      - RUSTFS_VOLUMES=/data
+      - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
+      - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ACCESS_KEY=rustfsadmin # смени в проде
+      - RUSTFS_SECRET_KEY=ChangeMe123! # смени в проде
+      - RUSTFS_OBS_LOGGER_LEVEL=info
+    volumes:
+      - rustfs_data:/data
+      - rustfs_logs:/logs
+    restart: unless-stopped
+    networks:
+      - pf-local-network
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9000/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # --- Temporal (workflow-service — единственный центральный оркестратор) ---
+  # Отдельная инстанция Postgres — Temporal управляет своей схемой сам
+  # (auto-setup) и не должен делить БД с прикладными сервисами.
+  temporal-postgres:
+    image: postgres:18
+    container_name: temporal-postgres
+    environment:
+      - POSTGRES_USER=temporal
+      - POSTGRES_PASSWORD=temporal
+      - POSTGRES_DB=temporal
+    volumes:
+      - temporal_postgres_data:/var/lib/postgresql
+    restart: unless-stopped
+    networks:
+      - pf-local-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U temporal" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  temporal:
+    image: temporalio/auto-setup:1.23.1.1
+    container_name: temporal
+    depends_on:
+      temporal-postgres:
+        condition: service_healthy
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=temporal-postgres
+    ports:
+      - "7233:7233"
+    restart: unless-stopped
+    networks:
+      - pf-local-network
+
+  temporal-ui:
+    image: temporalio/ui:2.54.0
+    container_name: temporal-ui
+    depends_on:
+      - temporal
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:8088
+    ports:
+      - "8088:8080"
+    restart: unless-stopped
+    networks:
+      - pf-local-network
+
+networks:
+  pf-local-network:
+    driver: bridge
 
 volumes:
   redis_data:
   postgres_data:
+  rustfs_data:
+  rustfs_logs:
+  temporal_postgres_data:
