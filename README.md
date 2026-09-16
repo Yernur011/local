@@ -26,6 +26,7 @@ docker compose up -d
 | temporal         | 7233           | Оркестратор для workflow-service               |
 | temporal-ui      | 8088           | UI для Temporal                                |
 | temporal-postgres| —              | Отдельная БД только для Temporal (auto-setup)  |
+| keycloak         | 8080           | Issuer для JWT-валидации (`realms/prayflow`), dev-mode, хранит данные в БД `security` (схема `keycloak`) |
 
 ## Базы данных в общем Postgres
 

@@ -189,6 +189,38 @@ services:
     networks:
       - pf-local-network
 
+  # --- Keycloak (issuer уже зашит по умолчанию в большинстве сервисов как
+  # http://localhost:8080/realms/prayflow, см. KEYCLOAK_ISSUER_URI в их
+  # application.yaml; storage-service ждёт 8081 — расхождение, не трогаем) ---
+  keycloak:
+    image: keycloak/keycloak:26.7.3
+    container_name: keycloak
+    command: start-dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/security
+      KC_DB_USERNAME: security
+      KC_DB_PASSWORD: security
+      # Отдельная схема внутри БД security, чтобы таблицы Keycloak
+      # не пересеклись с JPA-таблицами security-сервиса (обе стороны
+      # по умолчанию используют схему public).
+      KC_DB_SCHEMA: keycloak
+      # Stateful-сессии: все user-сессии (не только offline) пишутся в БД,
+      # а не только в Infinispan-кэш в памяти — переживают рестарт контейнера.
+      # В 26.x включено по умолчанию, но указываем явно, чтобы не сломалось
+      # при апгрейде образа.
+      KC_FEATURES: persistent-user-sessions
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    networks:
+      - pf-local-network
+
 networks:
   pf-local-network:
     driver: bridge
