@@ -1,0 +1,5 @@
+test-job:
+  script:
+    - echo "Hello from k3s runner!"
+    - hostname
+    - pwd
